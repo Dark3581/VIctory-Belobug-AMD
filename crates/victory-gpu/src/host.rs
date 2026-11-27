@@ -244,11 +244,29 @@ pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
 /// A queue of its own that new memory is waited for with ([`mapped`]).
 struct Aside {
     queue: ID3D12CommandQueue,
-    list: ID3D12CommandList,
+    /// [`APART_LISTS`] lists of the same copy (one with
+    /// [`mapped_apart`] off): one is run again only after its last run.
+    lists: Vec<ID3D12CommandList>,
     fence: ID3D12Fence,
     event: windows::Win32::Foundation::HANDLE,
     value: u64,
     _keep: (ID3D12CommandAllocator, [ID3D12Resource; 2]),
+}
+
+/// Lists of [`Aside`] with [`mapped_apart`] on: as many waits in the air.
+const APART_LISTS: u64 = 8;
+
+/// Whether [`mapped`] sends its copy under the lock and waits for it
+/// outside (`VICTORY_MAPPED_APART=1`; off by default: the lock is held
+/// through the wait, one waiter at a time, as before). What each caller
+/// waits for is the same either way: a submission sent after its memory
+/// was made. Apart, the threads that made memory at the same time wait
+/// side by side instead of one behind the other (run belo3, an RTX 3070
+/// Ti: 770 waits a second, 0.15 ms each on average, the longest 24 ms,
+/// all of them behind one lock).
+fn mapped_apart() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAPPED_APART").is_some_and(|v| v == "1"))
 }
 // SAFETY: D3D12 objects are free-threaded, the event is waited on by one
 // thread at a time (the lock).
@@ -298,12 +316,18 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                 ..Default::default()
             })?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
-            list.CopyBufferRegion(&to, 0, &from, 0, 16);
-            list.Close()?;
+            let mut lists = Vec::new();
+            for _ in 0..if mapped_apart() { APART_LISTS } else { 1 } {
+                // One allocator, lists recorded one after another.
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                list.CopyBufferRegion(&to, 0, &from, 0, 16);
+                list.Close()?;
+                lists.push(list.cast()?);
+            }
             *aside = Some(Aside {
                 queue,
-                list: list.cast()?,
+                lists,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 event: CreateEventW(None, false, false, None)?,
                 value: 0,
@@ -311,11 +335,26 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             });
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
-        a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
-        a.value += 1;
-        a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
+        let value = a.value + 1;
+        let n = a.lists.len() as u64;
+        let list = a.lists[(value % n) as usize].clone();
+        if n > 1 && value > n && a.fence.GetCompletedValue() < value - n {
+            // That list's last run is still in the air (rare: as many waits
+            // as there are lists): it is not sent again before it is done.
+            // A null event: the call returns when the value is reached.
+            a.fence.SetEventOnCompletion(value - n, windows::Win32::Foundation::HANDLE::default())?;
+        }
+        a.queue.ExecuteCommandLists(&[Some(list)]);
+        a.queue.Signal(&a.fence, value)?;
+        a.value = value;
+        if n > 1 {
+            let fence = a.fence.clone();
+            drop(aside);
+            if fence.GetCompletedValue() < value {
+                fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            }
+        } else if a.fence.GetCompletedValue() < value {
+            a.fence.SetEventOnCompletion(value, a.event)?;
             WaitForSingleObject(a.event, INFINITE);
         }
     }
