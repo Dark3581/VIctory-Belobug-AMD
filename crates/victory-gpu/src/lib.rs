@@ -48,6 +48,8 @@ mod book;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+pub use host::set_fallback_window_close_handler;
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;

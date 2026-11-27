@@ -10625,12 +10625,28 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     Ok(HWND(hwnd as *mut _))
 }
 
+static FALLBACK_CLOSE: OnceLock<fn()> = OnceLock::new();
+
+/// Let the title runtime suspend and save when the renderer owns the window.
+pub fn set_fallback_window_close_handler(handler: fn()) {
+    let _ = FALLBACK_CLOSE.set(handler);
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_CLOSE && let Some(close) = FALLBACK_CLOSE.get() {
+        close();
+        return LRESULT(0);
+    }
+    if message == WM_DESTROY {
+        // SAFETY: this thread runs the fallback window's own message loop.
+        unsafe { PostQuitMessage(0) };
+        return LRESULT(0);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }

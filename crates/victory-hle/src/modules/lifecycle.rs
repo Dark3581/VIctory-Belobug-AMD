@@ -246,10 +246,12 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title("window closed", Box::new(|| {}));
+    // Shells and Process.CloseMainWindow can send WM_CLOSE directly. Let
+    // helper and child windows process their own close normally.
+    if (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
+        || (message == wm::WM_CLOSE && is_main_window(hwnd))
+    {
+        close_title();
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
@@ -300,6 +302,20 @@ extern "system" fn window_proc(
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
+}
+
+fn is_main_window(hwnd: HWND) -> bool {
+    // SAFETY: window_proc supplies a live window owned by this process.
+    unsafe {
+        wm::IsWindowVisible(hwnd) != 0
+            && wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_CHILD == 0
+            && wm::GetWindow(hwnd, wm::GW_OWNER).is_null()
+            && wm::GetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE) as u32 & wm::WS_EX_TOOLWINDOW == 0
+    }
+}
+
+fn close_title() {
+    end_title("window closed", Box::new(|| {}));
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -415,6 +431,8 @@ fn end() {
 }
 
 pub(crate) fn module() -> HleModule {
+    #[cfg(windows)]
+    victory_gpu::set_fallback_window_close_handler(close_title);
     HleModule {
         name: "lifecycle",
         dlls: &[
@@ -588,6 +606,58 @@ mod tests {
             assert!(!wm::GetPropW(hwnd, TITLE_PROC).is_null());
             wm::DestroyWindow(hwnd);
         }
+    }
+
+    // Run each close in a child because end_title normally exits the process.
+    #[test]
+    fn closing_the_game_window_suspends_and_exits() {
+        use std::io::Write;
+        const CHILD: &str = "VICTORY_TEST_WINDOW_CLOSE";
+        extern "system" fn mark(flag: u8, context: *mut c_void) {
+            println!("CLOSE_ROUTINE {} {flag}", context as usize);
+            std::io::stdout().flush().unwrap();
+        }
+        let Some(command) = std::env::var_os(CHILD) else {
+            for kind in ["direct", "system"] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "modules::lifecycle::tests::closing_the_game_window_suspends_and_exits", "--nocapture"])
+                    .env(CHILD, kind)
+                    .output().unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success(), "{kind}: {stdout} {stderr}");
+                let events: Vec<_> = stdout.lines().filter(|s| s.starts_with("CLOSE_")).collect();
+                assert_eq!(events, ["CLOSE_HELPER_GONE", "CLOSE_ROUTINE 1 1", "CLOSE_ROUTINE 2 1"], "{kind}: {stdout}");
+            }
+            return;
+        };
+        let null = std::ptr::null_mut();
+        let make = |parent, style| CreateWindowExW(
+            wm::WS_EX_NOACTIVATE, w!("STATIC"), w!("close test"), style,
+            -8000, -8000, 64, 48, parent, null, null, std::ptr::null(),
+        );
+        let main = make(null, wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE);
+        let helper = make(main, wm::WS_CHILD | wm::WS_VISIBLE);
+        assert!(!main.is_null() && !helper.is_null());
+        // SAFETY: both windows belong to this thread and process.
+        unsafe {
+            wm::SendMessageW(helper, wm::WM_CLOSE, 0, 0);
+            assert_eq!(wm::IsWindow(helper), 0);
+        }
+        println!("CLOSE_HELPER_GONE");
+        let mut id = 0;
+        RegisterAppConstrainedChangeNotification(Some(mark), 1usize as *mut c_void, &mut id);
+        RegisterAppStateChangeNotification(Some(mark), 2usize as *mut c_void, &mut id);
+        // SAFETY: the visible top-level window is owned by this test thread.
+        unsafe {
+            if command == "system" {
+                wm::SendMessageW(main, wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 1, 0);
+            } else {
+                wm::SendMessageW(main, wm::WM_CLOSE, 0, 0);
+            }
+        }
+        std::thread::sleep(Duration::from_secs(5));
+        panic!("The window closed without ending the title process");
     }
 
     thread_local! {
