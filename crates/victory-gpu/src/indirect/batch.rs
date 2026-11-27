@@ -85,7 +85,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             cost = record[0] * record[1];
         } else if (kind == 2) {
             uint3 g = uint3(record[0], record[1], record[2]);
-            g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
+#if GROUPS_CAP
+            if (g.x > GROUPS_MAX || g.y > GROUPS_MAX || g.z > GROUPS_MAX
+                || (g.y != 0 && g.x > GROUPS_MAX / g.y)
+                || (g.z != 0 && g.x * g.y > GROUPS_MAX / g.z)) {
+                g = uint3(0, 0, 0);
+            }
+#endif
+            g = min(g,uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
             if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
                 g = uint3(0, 0, 0);
             }

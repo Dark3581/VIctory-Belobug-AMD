@@ -117,6 +117,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         draw_counts = uint2(count, instances);
     } else if (active && kind == 2) {
         uint3 g = src_args.Load3(src_at);
+#if GROUPS_CAP
+        // More groups in all than `groups_max` asked for: runs empty.
+        if (g.x > GROUPS_MAX || g.y > GROUPS_MAX || g.z > GROUPS_MAX
+            || (g.y != 0 && g.x > GROUPS_MAX / g.y)
+            || (g.z != 0 && g.x * g.y > GROUPS_MAX / g.z)) {
+            g = uint3(0, 0, 0);
+        }
+#endif
         // Up to WIDEST groups in x run as asked (`widest`).
         g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
         // x * y fits 32 bits where it is looked at; the whole count may not.
@@ -303,10 +311,53 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").map_or(true, |v| v != "0"))
 }
 
+/// `VICTORY_INDIRECT_GROUPS_MAX=<n>` (unset or 0: off): an indirect compute
+/// record that asks for more than `n` groups in all (x * y * z, as the title
+/// wrote it, before any cut) runs empty, in both clamps. An experiment, not
+/// a fix, ported from AnyBox (`d3d12_x.indirect_groups_max`): there the
+/// title's screen-probe trace (`CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar`,
+/// 237,600 groups of 32 threads in every traced frame, and its ray-miss pass
+/// with the same count) cost 270-294 ms a frame on data nothing had written
+/// (measured there, runs 45-73); 50000 or 200000 ran them empty. Here, on a
+/// card that is not AMD's, that record runs cut to 65,535 groups
+/// ([`widest`]); what it costs here is not measured. Mesh records are not
+/// touched (they stop at 65,535 already). What reads the trace's output
+/// then reads what the memory held before; AnyBox saw one device loss in a
+/// resolve pass in one of two runs with it (not proven to come from it).
+fn groups_max() -> Option<u32> {
+    static MAX: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let n = std::env::var("VICTORY_INDIRECT_GROUPS_MAX").ok()?.trim().parse::<u32>().ok().filter(|&n| n > 0)?;
+        tracing::info!(
+            n,
+            "indirect compute records that ask for more than this many groups run empty (VICTORY_INDIRECT_GROUPS_MAX)"
+        );
+        Some(n)
+    })
+}
+
+/// Whether a compute record of `g` groups asks for more than `max` in all:
+/// what the clamps' `GROUPS_CAP` test computes, in the same order.
+#[cfg(test)]
+fn over_groups_max(g: [u32; 3], max: u32) -> bool {
+    g.iter().any(|&d| d > max) || (g[1] != 0 && g[0] > max / g[1]) || (g[2] != 0 && g[0].wrapping_mul(g[1]) > max / g[2])
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    make_capped(device, source, groups_max())
+}
+
+/// [`make_from`] with the cap on records' groups given ([`groups_max`]).
+fn make_capped(device: &ID3D12Device, source: &str, cap: Option<u32>) -> windows::core::Result<Clamp> {
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define GROUPS_CAP {}\n#define GROUPS_MAX {}u\n{source}",
+        widest(amd(device)),
+        rest(),
+        u32::from(cap.is_some()),
+        cap.unwrap_or(u32::MAX)
+    );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -3142,6 +3193,77 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             }
             // (A mesh record that asks for nothing notes nothing.)
             assert_eq!(seen[0], seen[1], "record {i} of kind {kind}: {:?}", records[i].1);
+        }
+    }
+
+    /// `VICTORY_INDIRECT_GROUPS_MAX`: in both clamps a compute record of more
+    /// groups in all than the cap runs empty, one of as many or fewer runs as
+    /// without it.
+    #[test]
+    fn warp_records_over_the_groups_cap_run_empty() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const CAP: u32 = 50_000;
+        let one = make_capped(&warp.device, SOURCE, Some(CAP)).expect("the capped clamp must compile on WARP");
+        let pass = make_capped(&warp.device, batch::SOURCE, Some(CAP)).expect("the capped batched clamp must compile on WARP");
+        let cases: [([u32; 3], bool); 8] = [
+            ([237_600, 1, 1], true),
+            ([CAP, 1, 1], false),
+            ([CAP + 1, 1, 1], true),
+            ([300, 200, 1], true),
+            ([100, 100, 5], false),
+            ([10, 10, 501], true),
+            ([1, 1, 1], false),
+            ([u32::MAX, u32::MAX, u32::MAX], true),
+        ];
+        let (src, src_ptr, src_gpu) = warp.shared_buffer(64 << 10);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (back, back_ptr, _) = warp.shared_buffer(64 << 10);
+        let dst = warp.default_uav(64 << 10);
+        let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+        for (i, &(groups, over)) in cases.iter().enumerate() {
+            assert_eq!(over_groups_max(groups, CAP), over, "{groups:?}");
+            let offset = i as u64 * 32;
+            for (w, &word) in groups.iter().enumerate() {
+                // SAFETY: eight records of 32 bytes in 64 KiB.
+                unsafe { src_ptr.cast::<u32>().add(i * 8 + w).write_volatile(word) };
+            }
+            for batched in [false, true] {
+                // SAFETY: mapped buffers; nothing runs.
+                unsafe { std::ptr::write_bytes(budget_ptr, 0, 256) };
+                if batched {
+                    batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+                    // SAFETY: the mapped table; the list has not run.
+                    let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 0, 0, 0]) };
+                    assert_eq!(table.place(1, offset, 2), Some(0));
+                } else {
+                    assert!(record_clamp_as(
+                        &one,
+                        &warp.list,
+                        (&dst, D3D12_RESOURCE_STATE_COMMON),
+                        budget_gpu,
+                        (&src, offset),
+                        None,
+                        (2, 12, 1),
+                        false,
+                    ));
+                }
+                // SAFETY: an open list; the records are readable as arguments.
+                unsafe {
+                    warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    warp.list.CopyBufferRegion(&back, 0, &dst, 0, 12);
+                    warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                }
+                warp.submit_and_wait();
+                // SAFETY: the list has run; mapped words.
+                let out: [u32; 3] = std::array::from_fn(|w| unsafe { back_ptr.cast::<u32>().add(w).read_volatile() });
+                if over {
+                    assert_eq!(out, [0, 0, 0], "{groups:?} batched {batched}");
+                } else {
+                    assert_eq!(out, groups, "{groups:?} batched {batched}");
+                }
+            }
         }
     }
 

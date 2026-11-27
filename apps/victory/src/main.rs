@@ -192,6 +192,21 @@ fn parse_jobs(value: &str) -> Result<usize, &'static str> {
         .map_err(|_| "expected a worker count of 1 or more")
 }
 
+/// D3D12 Agility SDK: the runtime in `.\D3D12\D3D12Core.dll` (SDK 1.620) is loaded
+/// instead of the system's, which on Windows 10 lacks directly indexed heaps.
+#[unsafe(no_mangle)]
+#[used]
+pub static D3D12SDKVersion: u32 = 620;
+
+#[repr(transparent)]
+pub struct SdkPath(*const u8);
+// SAFETY: points at a static, immutable byte string.
+unsafe impl Sync for SdkPath {}
+
+#[unsafe(no_mangle)]
+#[used]
+pub static D3D12SDKPath: SdkPath = SdkPath(b".\\D3D12\\\0".as_ptr());
+
 fn main() -> Result<()> {
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.

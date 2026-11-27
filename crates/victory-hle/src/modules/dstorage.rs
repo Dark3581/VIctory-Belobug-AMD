@@ -35,6 +35,8 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
 
+mod read_cache;
+
 /// The factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
     0x6295_9d11,
@@ -150,7 +152,15 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let cached = read_cache::cache().and_then(|cache| {
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+        let (io, overlapped) = match reopen(&files.first, FILE_FLAG_OVERLAPPED) {
+            Some(io) => (io, true),
+            None => (files.first.try_clone().ok()?, false),
+        };
+        cache.source(io, overlapped)
+    });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files, cached });
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -277,6 +287,27 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// The file in the read cache, when it is on (`read_cache`).
+    cached: Option<std::sync::Arc<read_cache::Source>>,
+}
+
+impl File {
+    /// Reads at `offset`, through the read cache when it is on; as
+    /// [`FileExt::seek_read`].
+    fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        match (&self.cached, read_cache::cache()) {
+            (Some(source), Some(cache)) => cache.read(source, out, offset, &|out: &mut [u8], at: u64| self.files.read_at(out, at)),
+            _ => self.files.read_at(out, offset),
+        }
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        if let (Some(source), Some(cache)) = (&self.cached, read_cache::cache()) {
+            cache.forget(source.serial);
+        }
+    }
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -828,6 +859,9 @@ impl Lanes {
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            if let Some(cache) = read_cache::cache() {
+                cache.report(elapsed);
+            }
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -1358,10 +1392,42 @@ extern "system" fn submit(this: QueueRef) {
         return;
     };
     let mut lanes = scheduler.lock();
+    // With the read cache on, the batch's file reads are planned before any
+    // worker can start one of them (`read_cache`).
+    if let Some(cache) = read_cache::cache()
+        && let Some((class, wants)) = lanes.lanes.get(&id).map(|l| (l.class, cache_wants(&l.unsubmitted)))
+        && !wants.is_empty()
+    {
+        drop(lanes);
+        cache.plan(&wants, class);
+        drop(wants);
+        lanes = scheduler.lock();
+    }
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");
     lanes.submit(id, false);
     scheduler.work.notify_all();
+}
+
+/// What the file requests among `commands` read, in their order, for the
+/// read cache.
+fn cache_wants(commands: &[Command]) -> Vec<read_cache::Want> {
+    commands
+        .iter()
+        .filter_map(|command| match command {
+            Command::Read(read) if read.request.options & MEMORY_SOURCE == 0 && !read.request.source.is_null() => {
+                // SAFETY: a file object we created; the title keeps it open
+                // while its requests are queued.
+                let file = &unsafe { &*read.request.source.cast::<Instance<File>>() }.state;
+                Some(read_cache::Want {
+                    source: file.cached.clone()?,
+                    offset: read.request.offset,
+                    len: u64::from(read.request.source_size),
+                })
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1546,9 +1612,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let files = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .files;
+    let files = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let started = std::time::Instant::now();
     let (mut done, mut tries) = (0, 0);
     let result = loop {
